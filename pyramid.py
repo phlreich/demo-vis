@@ -9,6 +9,7 @@ import sys
 import time
 from math import ceil
 from typing import List, Optional, Tuple
+from datetime import datetime
 
 import numpy as np
 
@@ -21,6 +22,16 @@ try:
     import pycountry
 except ImportError:
     pycountry = None
+
+# Optional OS-specific deps (keyboard)
+try:
+    import msvcrt  # Windows
+except ImportError:
+    msvcrt = None
+try:
+    import termios, tty, select  # Unix-like
+except ImportError:
+    termios = tty = select = None
 
 # ===== Display constants =====
 CLEAR_TO_EOL = "\x1b[K"
@@ -47,6 +58,9 @@ REPRO_START = 15
 REPRO_END = 49           # inclusive
 
 IDB_BASE = "https://api.census.gov/data/timeseries/idb/1year"  # used for POP (and survival estimation)
+
+# ===== Bar fill tuning =====
+INITIAL_FILL_RATIO = 1.75  # target initial (and post-resize/restart) fill of bar width
 
 # ---------- Console helpers ----------
 def supports_color() -> bool:
@@ -121,7 +135,6 @@ def fetch_pop_year(iso2: str, year: int, sex_code: str) -> Optional[Tuple[np.nda
     return arr, name
 
 def latest_year_with_data(iso2: str) -> Optional[int]:
-    from datetime import datetime
     current_year = datetime.utcnow().year
     for yr in range(current_year, 1949, -1):
         rows = idb_request({
@@ -140,9 +153,8 @@ def choose_adjacent_year_pair(iso2: str, around_year: Optional[int]) -> Optional
     Prefer (y, y+1) with y close to around_year; otherwise fall back to latest-1, latest.
     """
     if around_year is not None:
-        # Try (around_year, around_year+1), else search nearby downwards
         candidates = []
-        for delta in range(0, 8):  # scan a small window
+        for delta in range(0, 8):
             y0 = around_year - delta
             candidates.append((y0, y0+1))
         for y0, y1 in candidates:
@@ -150,7 +162,6 @@ def choose_adjacent_year_pair(iso2: str, around_year: Optional[int]) -> Optional
             b = idb_request({"get": "POP", "for": f"genc standard countries and areas:{iso2}", "time": str(y1), "AGE":"0","SEX":"0"})
             if a and len(a) > 1 and b and len(b) > 1:
                 return y0, y1
-    # fallback: latest-1, latest
     latest = latest_year_with_data(iso2)
     if latest and latest > 1950:
         prev = latest - 1
@@ -178,11 +189,7 @@ def load_asfr(tfr: float, asfr_csv: Optional[str]) -> np.ndarray:
     return tfr * make_default_asfr_shape()
 
 def make_fallback_survival(sex: str) -> np.ndarray:
-    """
-    Friendlier fallback than the previous version: reasonable open-ended survival (~0.64–0.67).
-    """
     ages = np.arange(A_MAX + 1, dtype=float)
-    # Gompertz-Makeham-ish hazard; tuned so s[100] ~ 0.64–0.67
     if sex == "male":
         A, B, c = 0.0005, 2.3e-5, 1.105
     else:
@@ -204,13 +211,10 @@ def load_survival(csv_path: Optional[str], sex: str) -> np.ndarray:
 
 # ---------- Estimate survival from IDB ----------
 def smooth_and_clip(s: np.ndarray) -> np.ndarray:
-    """Light smoothing + clipping for stability."""
     s = np.clip(s, 0.0, 0.9995)
-    # 3-point triangular smoother
     kernel = np.array([0.25, 0.5, 0.25])
     s2 = s.copy()
     s2[1:-1] = np.convolve(s, kernel, mode="same")[1:-1]
-    # Encourage non-increasing with age from 30+ (keeps infant/child bump)
     for a in range(31, A_MAX + 1):
         s2[a] = min(s2[a], s2[a-1])
     return np.clip(s2, 0.0, 0.9995)
@@ -230,15 +234,12 @@ def estimate_survival_from_idb(iso2: str, around_year: Optional[int]) -> Optiona
     female_t1, _ = f1
     eps = 1e-9
 
-    # Ages 0..99
     s_m = np.zeros(A_MAX + 1); s_f = np.zeros(A_MAX + 1)
-    denom_m = np.maximum(male_t[:A_MAX], eps)     # 0..99
+    denom_m = np.maximum(male_t[:A_MAX], eps)
     denom_f = np.maximum(female_t[:A_MAX], eps)
-    s_m[:A_MAX] = male_t1[1:A_MAX+1] / denom_m    # 0..99 -> 1..100
+    s_m[:A_MAX] = male_t1[1:A_MAX+1] / denom_m
     s_f[:A_MAX] = female_t1[1:A_MAX+1] / denom_f
 
-    # Open-ended 100+: solve for s[100] using cohort identity
-    # n100+_t1 = s[99]*n99_t + s100plus*n100+_t
     s99m = s_m[99]; s99f = s_f[99]
     n100m_t = max(male_t[A_MAX], 0.0); n100m_t1 = max(male_t1[A_MAX], 0.0)
     n100f_t = max(female_t[A_MAX], 0.0); n100f_t1 = max(female_t1[A_MAX], 0.0)
@@ -273,7 +274,56 @@ def baseline_max_side_from_arrays(male: np.ndarray, female: np.ndarray, group_si
     f = group_sums(female, group_size)
     return max(max(m) if m else 1.0, max(f) if f else 1.0)
 
-def render_frame(male, female, tfr, year, group_size, cols, rows, max_age, fixed_scale, meta: str):
+def compute_fixed_scale(male: np.ndarray, female: np.ndarray, group_size: int, fill_ratio: float) -> float:
+    """Choose fixed_scale so the max cohort fills ~fill_ratio of bar width."""
+    base = baseline_max_side_from_arrays(male, female, group_size)
+    if base <= 0:
+        return 1.0
+    ratio = fill_ratio if (fill_ratio > 0.01 and fill_ratio <= 1.0) else 1.0
+    return base / ratio
+
+def build_header(cols: int, tfr: float, sim_year: int, calendar_year_str: str, group_size: int, meta: str, paused: bool) -> str:
+    # Priority: core info first, then Leslie source, then meta, then controls.
+    status = "[PAUSED] " if paused else ""
+    leslie_src = "IDB" if "IDB" in meta else "fallback"
+    core = f"TFR={tfr:.2f} | SY={sim_year} | Year={calendar_year_str} | A/L={group_size}"
+    leslie = f" | Leslie={leslie_src}"
+    meta_piece = f" | {meta}" if meta else ""
+    controls = "  [p: pause/resume, r: restart]"
+
+    header = status + core + leslie + meta_piece + controls
+    if len(header) <= cols:
+        return header
+
+    # 1) Drop meta if needed
+    header = status + core + leslie + controls
+    if len(header) <= cols:
+        return header
+
+    # 2) Abbreviate even further
+    core_short = f"TFR {tfr:.2f} | SY {sim_year} | {calendar_year_str} | A/L {group_size}"
+    header = status + core_short + leslie + controls
+    if len(header) <= cols:
+        return header
+
+    # 3) Drop Leslie if still too long
+    header = status + core_short + controls
+    if len(header) <= cols:
+        return header
+
+    # 4) Minimal core
+    core_tiny = f"{calendar_year_str} | SY {sim_year} | TFR {tfr:.2f}"
+    header = status + core_tiny + controls
+    if len(header) <= cols:
+        return header
+
+    # 5) As a last resort, hard truncate and add ellipsis
+    trimmed = (status + core_tiny)
+    if len(trimmed) > cols:
+        return (trimmed[:max(0, cols-1)] + "…")[:cols]
+    return (trimmed + "…")[:cols]
+
+def render_frame(male, female, tfr, sim_year, calendar_year_str, group_size, cols, rows, max_age, fixed_scale, meta: str, paused: bool):
     header_lines = 1
     n_rows = rows - header_lines
     if n_rows < 1 or cols < 5:
@@ -303,19 +353,21 @@ def render_frame(male, female, tfr, year, group_size, cols, rows, max_age, fixed
         top_cohort_offset = 0
 
     lines = []
-    header = f"TFR={tfr:.2f} | Year={year} | Ages/line={group_size} | Leslie (ASFR+Survival est={ 'IDB' if 'IDB' in meta else 'fallback'}) | {meta}"
-    if len(header) < cols:
-        header = header.center(cols)
+    header = build_header(cols, tfr, sim_year, calendar_year_str, group_size, meta, paused)
     lines.append(header[:cols])
 
     max_side = fixed_scale or 1.0
 
     for i in range(n_rows):
         m = male_o2y[i]; f = fem_o2y[i]
-        m_len = max(0, min(int(round((m / max_side) * bar_side)), bar_side))
-        f_len = max(0, min(int(round((f / max_side) * bar_side)), bar_side))
+        bar_total = max(3, cols // 2)
+        bar_side = (bar_total - 1) // 2
         tex_i = i % len(MALE_TEXTURES)
         m_char = MALE_TEXTURES[tex_i]; f_char = FEMALE_TEXTURES[tex_i]
+
+        m_len = max(0, min(int(round((m / max_side) * bar_side)), bar_side))
+        f_len = max(0, min(int(round((f / max_side) * bar_side)), bar_side))
+
         left_pad = " " * (bar_side - m_len)
         right_pad = " " * (bar_side - f_len)
 
@@ -352,6 +404,43 @@ def draw_lines_diff(new_lines, old_lines, force_full=False):
     sys.stdout.flush()
     return new_lines
 
+# ---------- Keyboard helpers ----------
+class KBState:
+    def __init__(self):
+        self._orig_termios = None
+
+    def enter_cbreak_if_needed(self):
+        if termios and tty and sys.stdin.isatty():
+            self._orig_termios = termios.tcgetattr(sys.stdin.fileno())
+            tty.setcbreak(sys.stdin.fileno())
+
+    def restore(self):
+        if self._orig_termios is not None:
+            try:
+                termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self._orig_termios)
+            except Exception:
+                pass
+            self._orig_termios = None
+
+def read_key_nonblocking() -> Optional[str]:
+    if msvcrt:
+        if msvcrt.kbhit():
+            try:
+                ch = msvcrt.getwch()
+            except Exception:
+                ch = msvcrt.getch().decode(errors="ignore")
+            return ch
+        return None
+    if select and sys.stdin.isatty():
+        r, _, _ = select.select([sys.stdin], [], [], 0)
+        if r:
+            try:
+                ch = sys.stdin.read(1)
+                return ch
+            except Exception:
+                return None
+    return None
+
 # ---------- Simulation core (implicit Leslie) ----------
 def advance_one_year(
     male: np.ndarray,
@@ -372,7 +461,7 @@ def advance_one_year(
     nm[1:A_MAX+1] += male[0:A_MAX] * s_male[0:A_MAX]
     nf[1:A_MAX+1] += female[0:A_MAX] * s_female[0:A_MAX]
 
-    nm[A_MAX] += male[A_MAX] * s_male[A_MAX]     # stayers in 100+
+    nm[A_MAX] += male[A_MAX] * s_male[A_MAX]
     nf[A_MAX] += female[A_MAX] * s_female[A_MAX]
     return nm, nf
 
@@ -424,11 +513,11 @@ def main():
     male = np.ones(A_MAX + 1, dtype=float)
     female = np.ones(A_MAX + 1, dtype=float)
     iso2 = None
+    init_year_used: Optional[int] = None
+
     if args.country:
         iso2 = iso2_from_country(args.country)
-        fetched = None
         if iso2 and requests is not None:
-            # Choose latest for init if --year missing
             init_year = args.year if args.year is not None else latest_year_with_data(iso2)
             if init_year is not None:
                 m = fetch_pop_year(iso2, init_year, "1")
@@ -436,6 +525,7 @@ def main():
                 if m and f:
                     male, name = m
                     female, _ = f
+                    init_year_used = init_year
                     meta = f"Country={name} ({iso2}), Year={init_year}"
         if not meta:
             if not iso2:
@@ -445,9 +535,17 @@ def main():
             else:
                 meta = f"No POP data for '{args.country}', using uniform t0"
 
+    # Calendar year baseline
+    start_calendar_year: Optional[int] = None
+    if args.year is not None:
+        start_calendar_year = args.year
+    elif init_year_used is not None:
+        start_calendar_year = init_year_used
+    else:
+        start_calendar_year = datetime.utcnow().year
+
     # Rates
     asfr = load_asfr(tfr, args.asfr_csv)
-    # Survival priority: CSV overrides > estimation > fallback
     if args.survival_male_csv or args.survival_female_csv:
         s_male = load_survival(args.survival_male_csv, "male")
         s_female = load_survival(args.survival_female_csv, "female")
@@ -466,16 +564,28 @@ def main():
         if meta:
             meta = f"{meta} | Survival=fallback"
 
-    fixed_scale = baseline_max_side_from_arrays(male, female, gpl)
+    # Keep copies for restart
+    male_init = male.copy()
+    female_init = female.copy()
 
-    year = 0
+    # Initial fixed scale: target ~3/4 width on the widest initial cohort
+    fixed_scale = compute_fixed_scale(male, female, gpl, INITIAL_FILL_RATIO)
+
+    sim_year = 0
+    paused = False
     prev_lines = []
     prev_cols, prev_rows = cols, rows
 
+    # Keyboard state (Unix-like)
+    kb = KBState()
+    last_step = time.monotonic()
+
     try:
+        kb.enter_cbreak_if_needed()
         sys.stdout.write(ALTBUF_ON + HIDE_CURSOR + CURSOR_HOME)
         sys.stdout.flush()
         while True:
+            # Handle window resize
             cols2, rows2 = get_terminal()
             size_changed = (cols2 != prev_cols or rows2 != prev_rows)
             if size_changed:
@@ -486,18 +596,46 @@ def main():
                     gpl = max(1, ceil((max_age + 1) / n_rows))
                 else:
                     max_age = min(A_MAX, n_rows * gpl - 1)
-                fixed_scale = baseline_max_side_from_arrays(male, female, gpl)
+                # Re-choose fixed scale on resize to maintain ~3/4 initial fill for current state
+                fixed_scale = compute_fixed_scale(male, female, gpl, INITIAL_FILL_RATIO)
 
-            frame_lines = render_frame(male, female, tfr, year, gpl, cols, rows, max_age, fixed_scale, meta)
+            # Calendar year string for header
+            cal_year_str = str(start_calendar_year + sim_year) if start_calendar_year is not None else "N/A"
+
+            # Render frame
+            frame_lines = render_frame(
+                male, female, tfr, sim_year, cal_year_str, gpl,
+                cols, rows, max_age, fixed_scale, meta, paused
+            )
             prev_lines = draw_lines_diff(frame_lines, prev_lines, force_full=size_changed)
 
-            time.sleep(seconds)
-            male, female = advance_one_year(male, female, asfr, s_male, s_female, args.srb)
-            year += 1
+            # Keyboard input
+            ch = read_key_nonblocking()
+            if ch:
+                c = ch.lower()
+                if c == 'p':
+                    paused = not paused
+                elif c == 'r':
+                    male = male_init.copy()
+                    female = female_init.copy()
+                    sim_year = 0
+                    fixed_scale = compute_fixed_scale(male, female, gpl, INITIAL_FILL_RATIO)
+                    paused = False
+                    last_step = time.monotonic()
+
+            # Step simulation when enough time elapsed and not paused
+            now = time.monotonic()
+            if not paused and (now - last_step) >= seconds:
+                male, female = advance_one_year(male, female, asfr, s_male, s_female, args.srb)
+                sim_year += 1
+                last_step = now
+
+            time.sleep(0.02)
             prev_cols, prev_rows = cols2, rows2
     except KeyboardInterrupt:
         pass
     finally:
+        kb.restore()
         sys.stdout.write(SHOW_CURSOR + ALTBUF_OFF + RESET + "\n")
         sys.stdout.flush()
 
